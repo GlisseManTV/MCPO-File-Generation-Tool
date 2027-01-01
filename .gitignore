@@ -379,5 +379,8 @@ Documentation/MCP_API_Exposed_Tools.md
 Documentation/MCP_Tools_Reference.md
 .clinerules/Architecture.md
 test/*
-RELEASE_NOTES.md
 .roo/rules/arch.md
+RELEASE_NOTES.md
+
+# Project plans and audit reports (local artifacts, not versioned)
+plans/
