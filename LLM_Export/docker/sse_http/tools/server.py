@@ -71,7 +71,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route, Mount
 from starlette.responses import Response, JSONResponse, StreamingResponse
 
-SCRIPT_VERSION = "1.0.6"
+SCRIPT_VERSION = "1.0.7"
 
 LOG_LEVEL_ENV = os.getenv("LOG_LEVEL")
 LOG_FORMAT_ENV = os.getenv("LOG_FORMAT", "%(asctime)s %(levelname)s %(name)s - %(message)s")
@@ -176,10 +176,29 @@ if DOCS_TEMPLATE_PATH and os.path.exists(DOCS_TEMPLATE_PATH):
 
 mcp = MCPServer(name="file_export")
 
+def _resolve_user_token_from_ctx(ctx) -> str:
+    """
+    Resolve the OpenWebUI token for upload_to_owui flows.
+
+    Prefers the caller's forwarded 'authorization' header (so the uploaded
+    file belongs to the calling user); falls back to the admin TOKEN
+    (JWT_SECRET) when absent, in which case the uploaded file will belong
+    to the admin user.
+    """
+    try:
+        token = ctx.request_context.request.headers.get("authorization")
+        if token:
+            logging.info("Received authorization header for upload_to_owui")
+            return token
+        logging.warning("No authorization header found, using admin TOKEN fallback for upload_to_owui (the uploaded file will belong to the admin user)")
+    except Exception:
+        logging.error("Error retrieving authorization header, using admin fallback for upload_to_owui")
+    return TOKEN
+
 @mcp.tool(
     name="full_context_document",
     title="Return the structure of a document (docx, xlsx, pptx)",
-    description="Return the structure, content, and metadata of a document based on its type (docx, xlsx, pptx). Unified output format with index, type, style, and text."
+    description="Return the structure, content, and metadata of a document based on its type (docx, xlsx, pptx). Unified output format with index, type, style, and text. file_id must be an OpenWebUI file ID of a file uploaded in the chat (from the files metadata injection) or an owui_file_id returned by create_file/generate_and_archive with upload_to_owui=true; export-server files are not editable."
 )
 
 async def full_context_document(
@@ -190,6 +209,15 @@ async def full_context_document(
     """
     Return the structure of a document (docx, xlsx, pptx) based on its file extension.
     The function detects the file type and processes it accordingly.
+
+    Args:
+        file_id: OpenWebUI file ID of a file uploaded in the chat (from the files
+            metadata injection), or the owui_file_id returned by create_file /
+            generate_and_archive when upload_to_owui=true. Export-server files
+            (URLs from create_file, export_ folder names) are NOT editable.
+        file_name: Name of the file with extension (e.g., 'report.docx'). Must
+            match the document identified by file_id.
+
     Returns:
         dict: A JSON object with the structure of the document.
     """
@@ -201,7 +229,7 @@ async def full_context_document(
         user_token=TOKEN
         logging.error(f"Error retrieving authorization header use admin fallback")
     try:
-        user_file = download_file(file_id=file_id,token=user_token)
+        user_file = download_file(file_id=file_id,token=user_token, expect_zip=True)
 
         if isinstance(user_file, dict) and "error" in user_file:
             return json.dumps(user_file, indent=4, ensure_ascii=False)
@@ -399,8 +427,12 @@ async def edit_document(
     Edits a document (docx, xlsx, pptx) using structured operations.
 
     Args:
-        file_id: Unique identifier for the document.
-        file_name: Name of the document file.
+        file_id: OpenWebUI file ID of a file uploaded in the chat (from the files
+            metadata injection), or the owui_file_id returned by create_file /
+            generate_and_archive when upload_to_owui=true. Export-server files
+            (URLs from create_file, export_ folder names) are NOT editable.
+        file_name: Name of the document file with extension (e.g., 'report.docx').
+            Must match the document identified by file_id.
         edits: Dictionary with:
             - "ops": List of structural changes.
             - "content_edits": List of content updates.
@@ -458,7 +490,7 @@ async def edit_document(
         logging.error(f"Error retrieving authorization header use admin fallback")
         user_token=TOKEN
     try:
-        user_file = download_file(file_id=file_id, token=user_token)
+        user_file = download_file(file_id=file_id, token=user_token, expect_zip=True)
         if isinstance(user_file, dict) and "error" in user_file:
             return json.dumps(user_file, indent=4, ensure_ascii=False)
 
@@ -865,7 +897,7 @@ async def edit_document(
 @mcp.tool(
     name="review_document",
     title="Review and comment on various document types",
-    description="Review an existing document of various types (docx, xlsx, pptx), perform corrections and add comments."
+    description="Review an existing document of various types (docx, xlsx, pptx), perform corrections and add comments. file_id must be an OpenWebUI file ID of a file uploaded in the chat (from the files metadata injection) or an owui_file_id returned by create_file/generate_and_archive with upload_to_owui=true; export-server files are not editable."
 )
 async def review_document(
     file_id: str,
@@ -877,7 +909,15 @@ async def review_document(
     Generic document review function that works with different document types.
     File type is automatically detected from the file extension.
     Returns a markdown hyperlink for downloading the reviewed document.
-    
+
+    Args:
+        file_id: OpenWebUI file ID of a file uploaded in the chat (from the files
+            metadata injection), or the owui_file_id returned by create_file /
+            generate_and_archive when upload_to_owui=true. Export-server files
+            (URLs from create_file, export_ folder names) are NOT editable.
+        file_name: Name of the file with extension (e.g., 'report.docx'). Must
+            match the document identified by file_id.
+
     For Excel files (.xlsx):
     - The index must be a cell reference (e.g. "A1", "B3", "C10")
     - These correspond to the "index" key returned by the full_context_document() function
@@ -902,7 +942,7 @@ async def review_document(
         logging.error(f"Error retrieving authorization header use admin fallback")
         user_token=TOKEN
     try:
-        user_file = download_file(file_id=file_id, token=user_token)
+        user_file = download_file(file_id=file_id, token=user_token, expect_zip=True)
         if isinstance(user_file, dict) and "error" in user_file:
             return json.dumps(user_file, indent=4, ensure_ascii=False)
 
@@ -1144,7 +1184,13 @@ async def review_document(
         )
 
 @mcp.tool()
-async def create_file(data: dict, persistent: bool = PERSISTENT_FILES, use_template: bool = True) -> dict:
+async def create_file(
+    data: dict,
+    persistent: bool = PERSISTENT_FILES,
+    use_template: bool = True,
+    upload_to_owui: bool = False,
+    ctx: Context = None
+) -> dict:
     """
     Create a single file based on 'data' description.
     data examples:
@@ -1155,6 +1201,7 @@ async def create_file(data: dict, persistent: bool = PERSISTENT_FILES, use_templ
       {"format":"csv","filename":"data.csv","content":[[...]]}
       {"format":"txt|xml|py|...","filename":"file.ext","content":"string"}
     use_template: if True (default), the configured default template (docx/pptx/xlsx) is applied when available; if False, a blank document is created. Ignored for formats without templates (pdf, csv, txt...).
+    upload_to_owui: if True, the generated file is ALSO uploaded to OpenWebUI so it becomes inspectable/editable/reviewable. The upload uses the caller's forwarded authorization token (so the file belongs to the calling user); if no token is forwarded, the admin JWT_SECRET fallback is used and the file will belong to the admin user. The response then includes owui_file_id, which can be passed to full_context_document / edit_document / review_document. If the upload fails, the export url is still returned along with an upload_warning field (generation never fails because of the upload). Workflow: generate with upload_to_owui=true -> take owui_file_id -> full_context_document/edit_document/review_document on it.
     """
     log.debug("Creating file via tool (server.py)")
     folder_path = _generate_unique_folder()
@@ -1203,10 +1250,30 @@ async def create_file(data: dict, persistent: bool = PERSISTENT_FILES, use_templ
         use_filename = filename or f"export.{format_type or 'txt'}"
         result = _create_raw_file(content if content is not None else "", use_filename, folder_path=folder_path)
 
+    response = {"url": result["url"]}
+
+    # Optional upload to OpenWebUI: gives the generated file an owui_file_id
+    # usable with full_context_document / edit_document / review_document.
+    if upload_to_owui:
+        user_token = _resolve_user_token_from_ctx(ctx)
+        base_name, ext = os.path.splitext(filename or os.path.basename(result["path"]))
+        upload_result = upload_file(
+            file_path=result["path"],
+            filename=base_name,
+            file_type=ext.lstrip("."),
+            token=user_token,
+        )
+        if isinstance(upload_result, dict) and "error" in upload_result:
+            # Graceful degradation: generation succeeded, upload failed
+            response["upload_warning"] = upload_result["error"].get("message", str(upload_result))
+        else:
+            response["owui_file_id"] = upload_result["file_id"]
+            response["owui_download_link"] = upload_result["file_path_download"]
+
     if not persistent:
         _cleanup_files(folder_path, FILES_DELAY)
 
-    return {"url": result["url"]}
+    return response
 
 
 @mcp.tool()
@@ -1215,13 +1282,16 @@ async def generate_and_archive(
     archive_format: str = "zip",
     archive_name: str | None = None,
     persistent: bool = PERSISTENT_FILES,
-    use_template: bool = True
+    use_template: bool = True,
+    upload_to_owui: bool = False,
+    ctx: Context = None
 ) -> dict:
     """
     Generate multiple files then archive them.
     files_data: list of 'data' dicts (same shape as for create_file)
     archive_format: zip | 7z | tar.gz
     use_template: global flag (default True) applied to all files; can be overridden per file with the "use_template": false key in each data dict of files_data (per-file value wins).
+    upload_to_owui: if True, the generated ARCHIVE is ALSO uploaded to OpenWebUI using the caller's forwarded authorization token (admin JWT_SECRET fallback otherwise; the file then belongs to the admin user). The response includes archive_url (same as url) and, on success, owui_file_id which can be passed to full_context_document / edit_document / review_document. If the upload fails, the archive urls are still returned along with an upload_warning field. Workflow: generate with upload_to_owui=true -> take owui_file_id -> full_context_document/edit_document/review_document on it.
     """
     log.debug("Generating archive via tool (server.py)")
     folder_path = _generate_unique_folder()
@@ -1310,10 +1380,31 @@ async def generate_and_archive(
             for p in generated_paths:
                 zipf.write(p, os.path.relpath(p, folder_path))
 
+    archive_url = _public_url(folder_path, archive_filename)
+    # "url" is kept for backward compatibility; "archive_url" is the canonical key
+    response = {"url": archive_url, "archive_url": archive_url}
+
+    # Optional upload of the archive itself to OpenWebUI
+    if upload_to_owui:
+        user_token = _resolve_user_token_from_ctx(ctx)
+        base_name, ext = os.path.splitext(archive_filename)
+        upload_result = upload_file(
+            file_path=archive_path,
+            filename=base_name,
+            file_type=ext.lstrip("."),
+            token=user_token,
+        )
+        if isinstance(upload_result, dict) and "error" in upload_result:
+            # Graceful degradation: generation succeeded, upload failed
+            response["upload_warning"] = upload_result["error"].get("message", str(upload_result))
+        else:
+            response["owui_file_id"] = upload_result["file_id"]
+            response["owui_download_link"] = upload_result["file_path_download"]
+
     if not persistent:
         _cleanup_files(folder_path, FILES_DELAY)
 
-    return {"url": _public_url(folder_path, archive_filename)}
+    return response
 
 from sse_starlette.sse import EventSourceResponse
 
@@ -1358,7 +1449,7 @@ async def handle_sse(request: Request) -> Response:
                     "tools": [
                         {
                             "name": "create_file",
-                            "description": "Create files in various formats (pdf, docx, pptx, xlsx, csv, txt, xml, py, etc.). Supports rich content including titles, paragraphs, lists, tables, images via queries, and more.",
+                            "description": "Create files in various formats (pdf, docx, pptx, xlsx, csv, txt, xml, py, etc.). Supports rich content including titles, paragraphs, lists, tables, images via queries, and more. With upload_to_owui=true, the generated file is also uploaded to OpenWebUI (using the caller's token) and the response includes owui_file_id, which can then be used with full_context_document / edit_document / review_document.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1453,6 +1544,11 @@ async def handle_sse(request: Request) -> Response:
                                         "type": "boolean",
                                         "default": True,
                                         "description": "Per-file override of the global use_template flag for this specific file (docx, pptx, xlsx only). Set to false to generate this file as a blank document without the template. Per-file value wins over the global flag."
+                                    },
+                                    "upload_to_owui": {
+                                        "type": "boolean",
+                                        "default": False,
+                                        "description": "If true, the generated file is ALSO uploaded to OpenWebUI using the caller's authorization token (admin JWT_SECRET fallback otherwise; the file then belongs to the admin user). The response then includes owui_file_id, usable with full_context_document / edit_document / review_document. If the upload fails, the export url is still returned along with an upload_warning field."
                                     }
                                 },
                                 "required": ["data"]
@@ -1460,7 +1556,7 @@ async def handle_sse(request: Request) -> Response:
                         },
                         {
                             "name": "generate_and_archive",
-                            "description": "Generate multiple files and create an archive (zip, 7z, tar.gz)",
+                            "description": "Generate multiple files and create an archive (zip, 7z, tar.gz). With upload_to_owui=true, the generated archive is also uploaded to OpenWebUI (using the caller's token) and the response includes owui_file_id, which can then be used with full_context_document / edit_document / review_document.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -1543,7 +1639,12 @@ async def handle_sse(request: Request) -> Response:
                                     },
                                     "archive_format": {"type": "string", "enum": ["zip", "7z", "tar.gz"]},
                                     "archive_name": {"type": "string"},
-                                    "persistent": {"type": "boolean"}
+                                    "persistent": {"type": "boolean"},
+                                    "upload_to_owui": {
+                                        "type": "boolean",
+                                        "default": False,
+                                        "description": "If true, the generated archive is ALSO uploaded to OpenWebUI using the caller's authorization token (admin JWT_SECRET fallback otherwise; the file then belongs to the admin user). The response then includes owui_file_id, usable with full_context_document / edit_document / review_document. If the upload fails, the archive urls are still returned along with an upload_warning field."
+                                    }
                                 },
                                 "required": ["files_data"]
                             }
@@ -1556,11 +1657,11 @@ async def handle_sse(request: Request) -> Response:
                                 "properties": {
                                     "file_id": {
                                         "type": "string",
-                                        "description": "The file ID from OpenWebUI file upload"
+                                        "description": "OpenWebUI file ID of a file uploaded in the chat (from the files metadata injection), or the owui_file_id returned by create_file/generate_and_archive with upload_to_owui=true. Export-server files (URLs from create_file, export_ folder names) are NOT editable."
                                     },
                                     "file_name": {
                                         "type": "string",
-                                        "description": "The name of the file with extension (e.g., 'report.docx', 'data.xlsx', 'presentation.pptx')"
+                                        "description": "The name of the file with extension (e.g., 'report.docx', 'data.xlsx', 'presentation.pptx'). Must match the document identified by file_id."
                                     }
                                 },
                                 "required": ["file_id", "file_name"]
@@ -1574,11 +1675,11 @@ async def handle_sse(request: Request) -> Response:
                                 "properties": {
                                     "file_id": {
                                         "type": "string",
-                                        "description": "The file ID from OpenWebUI"
+                                        "description": "OpenWebUI file ID of a file uploaded in the chat (from the files metadata injection), or the owui_file_id returned by create_file/generate_and_archive with upload_to_owui=true. Export-server files (URLs from create_file, export_ folder names) are NOT editable."
                                     },
                                     "file_name": {
                                         "type": "string",
-                                        "description": "The name of the file with extension"
+                                        "description": "The name of the file with extension. Must match the document identified by file_id."
                                     },
                                     "edits": {
                                         "type": "object",
@@ -1649,11 +1750,11 @@ async def handle_sse(request: Request) -> Response:
                                 "properties": {
                                     "file_id": {
                                         "type": "string",
-                                        "description": "The file ID from OpenWebUI"
+                                        "description": "OpenWebUI file ID of a file uploaded in the chat (from the files metadata injection), or the owui_file_id returned by create_file/generate_and_archive with upload_to_owui=true. Export-server files (URLs from create_file, export_ folder names) are NOT editable."
                                     },
                                     "file_name": {
                                         "type": "string",
-                                        "description": "The name of the file with extension"
+                                        "description": "The name of the file with extension. Must match the document identified by file_id."
                                     },
                                             "review_comments": {
                                                 "type": "array",
@@ -1691,24 +1792,38 @@ async def handle_sse(request: Request) -> Response:
 
                 try:
                     if tool_name == "create_file":
+                        arguments.setdefault("ctx", ctx)
                         result = await create_file(**arguments)
+                        create_text = f"File created successfully: {result.get('url')}"
+                        if isinstance(result, dict):
+                            if result.get("owui_file_id"):
+                                create_text += f"\nOpenWebUI file id: {result.get('owui_file_id')} (usable with full_context_document / edit_document / review_document)"
+                            if result.get("upload_warning"):
+                                create_text += f"\nUpload warning: {result.get('upload_warning')}"
                         response["result"] = {
                             "content": [
                                 {
                                     "type": "text",
-                                    "text": f"File created successfully: {result.get('url')}"
+                                    "text": create_text
                                 }
                             ],
                             "isError": False
                         }
 
                     elif tool_name == "generate_and_archive":
+                        arguments.setdefault("ctx", ctx)
                         result = await generate_and_archive(**arguments)
+                        archive_text = f"Archive created successfully: {result.get('archive_url') or result.get('url')}"
+                        if isinstance(result, dict):
+                            if result.get("owui_file_id"):
+                                archive_text += f"\nOpenWebUI file id: {result.get('owui_file_id')} (usable with full_context_document / edit_document / review_document)"
+                            if result.get("upload_warning"):
+                                archive_text += f"\nUpload warning: {result.get('upload_warning')}"
                         response["result"] = {
                             "content": [
                                 {
                                     "type": "text",
-                                    "text": f"Archive created successfully: {result.get('url')}"
+                                    "text": archive_text
                                 }
                             ],
                             "isError": False
