@@ -103,6 +103,8 @@ Clean, scalable, and ready for deployment. 🚀
 - 🔗 The **only** valid download link is provided by the tool — no fake paths!
 - ⚠️ Always check the **`warnings`** list in the response of `create_file` / `generate_and_archive`: it aggregates ALL non-fatal warnings (`template_warning`, `upload_warning`, ...) so they are never silently missed. The individual `template_warning` / `upload_warning` fields are kept for backward compatibility.
 - 📦 The `_YYYYMMDD_HHMMSS` suffix appended to `archive_name` is **automatic and cannot be disabled** — it guarantees uniqueness (e.g. `archive_name="report"` produces `report_20270101_191426.zip`).
+- 🔁 **Anticipate `upload_to_owui=true` if post-generation verification or editing is expected**: only files (or archives) generated with `upload_to_owui=true` come with an `owui_file_id` usable with `full_context_document` / `edit_document` / `review_document`. Files that exist only on the export server (plain download URLs) are **not editable**.
+- 🌐 Download URLs containing non-ASCII file names are **percent-encoded** (standard HTTP behavior, e.g. `документ.yaml` is served as `%D0%B4%D0%BE%D0%BA%D1%83%D0%BC%D0%B5%D0%BD%D1%82.yaml`): this is normal — the link works as-is in browsers and download tools.
 - 🧩 Structured parameters are forgiving: `data` / `files_data` / `slides_data` passed as a JSON **string** are parsed automatically; anything else is rejected with an explicit guided error (never a raw traceback).
 
 ---
@@ -134,6 +136,20 @@ Write formulas in `content` (e.g. `=B7*C7`, `=SUM(E7:E10)`) **as if the content 
 - ✅ Or use `use_template=false` when you want formulas written completely verbatim — the content then starts at `A1`, no shift is applied, and references are predictable.
 - ✅ Without a template (or with a template whose content starts at `A1`, offset `(0,0)`), **no transformation is applied at all** — formulas are written exactly as provided.
 - ℹ️ **Absolute references (`$`) are deliberately NOT shifted** by the formula shift — this is the intended behavior, not a bug: use relative references for content that follows the template layout, and absolute references only when you deliberately want a fixed cell.
+
+### Formula language: written verbatim — use English function names for portability
+
+Formulas are stored **exactly as provided** — no translation is ever applied by the generator (verified: openpyxl writes the formula string verbatim into the `.xlsx` file, e.g. `<f>SOMME(1;2)</f>`). The OOXML file format expects the **English canonical form** of function names (`SUM`, `AVERAGE`, `IF`, ...): spreadsheet applications display functions localized according to the client's language (a French-locale Excel displays `SOMME` for `SUM`), but the file itself contains the form you provided. If a localized name is written (e.g. `=SOMME(...)`), some spreadsheet applications may not recognize it (`#NAME?` error).
+
+**Recommendation:** always write formulas with **English function names** (`SUM`, `AVERAGE`, `COUNTIF`, ...) for portability, regardless of the end-user's Excel language.
+
+### The `@` prefix you see (e.g. `=@SOMME(...)`) is added by Excel, NOT by this tool
+
+If you open a generated file and Excel displays `=@SOMME(D5:D7)` (or `=@SUM(...)`) instead of the formula you provided, **the stored file is correct**. The generator (openpyxl) writes the formula **verbatim** — verified at the raw XML level: the stored cell content is `<f>SOMME(D5:D7)</f>`, with no `@` character anywhere in the `.xlsx`. The formula-shift feature likewise never inserts `@`.
+
+The `@` is added by **Excel itself when opening/displaying the file**: since Excel 2010/365, `@` is the **implicit intersection operator**. When Excel encounters a legacy formula (or a formula written by a third-party tool without modern dynamic-array metadata), it transparently prepends `@` to express "evaluate this formula in the current row/column context only". This is a display/compatibility artifact of Excel — other viewers (LibreOffice, Google Sheets, some previews) may show it too. The formula remains functionally equivalent, and if the user re-saves the file from Excel, the `@` becomes part of the stored formula.
+
+**How to avoid ambiguity:** write formulas with **English canonical function names** (`=SUM(D5:D7)` instead of `=SOMME(D5:D7)`). OOXML stores English names, localized Excel displays them in the client's language, and this also avoids the `@`-prefixed legacy-formula handling. To verify what is actually stored in the generated file (independent of any viewer), use `full_context_document`: the `formula` field shows the verbatim stored formula.
 
 ### Formulas have NO cached computed value right after generation (normal)
 
