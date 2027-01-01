@@ -1,5 +1,16 @@
 # MCP-File-Generation-Tool – Export Files Directly from Open WebUI
 
+## ⚠️ **IMPORTANT NOTE** ⚠️
+
+<div align="center">
+
+**THIS TOOL OFFERS A MORE COMPLETE FEATURE SET THAN OPEN WEBUI'S BUILT-IN CAPABILITIES,**
+**BUT SINCE THE LATEST OPEN WEBUI VERSIONS, MOST OF ITS FEATURES CAN ALSO BE USED DIRECTLY FROM OPEN WEBUI ITSELF.**
+
+**👉 See [Use Open WebUI Directly](Documentation/UseOpenWebUIDirectly.md) to do it yourself (e.g. via OpenTerminal).**
+
+</div>
+
 A lightweight, MCPO-integrated tool that lets you **generate, edit and review real files** (PDF, Excel, PowerPoint, Word, ZIP, etc.) directly from Open WebUI — just like ChatGPT or Claude.
 
 ✅ Supports both **Docker** and **Python**
@@ -39,6 +50,7 @@ https://github.com/user-attachments/assets/1e70a977-62f1-498c-895c-7db135ded95b
   - [Prompt_Examples.md](https://github.com/GlisseManTV/MCPO-File-Generation-Tool/blob/master/Documentation/Prompt_Examples.md)
   - [HowToConfigure.md](https://github.com/GlisseManTV/MCPO-File-Generation-Tool/blob/master/Documentation/HowToConfigure.md)
   - [HowToUse.md](https://github.com/GlisseManTV/MCPO-File-Generation-Tool/blob/master/Documentation/HowToUse.md)
+  - [UseOpenWebUIDirectly.md](https://github.com/GlisseManTV/MCPO-File-Generation-Tool/blob/master/Documentation/UseOpenWebUIDirectly.md)
   - [Supported File Types](#supported-file-types)  
   - [Best_Practices.md](https://github.com/GlisseManTV/MCPO-File-Generation-Tool/blob/master/Documentation/Best_Practices.md)
   - [Prompt_Examples.md](https://github.com/GlisseManTV/MCPO-File-Generation-Tool/blob/master/Documentation/Prompt_Examples.md)
@@ -73,6 +85,7 @@ https://github.com/user-attachments/assets/1e70a977-62f1-498c-895c-7db135ded95b
 ## Prompt examples [here](https://github.com/GlisseManTV/MCPO-File-Generation-Tool/blob/master/Documentation/Prompt_Examples.md)
 ## How to use the tool [here](https://github.com/GlisseManTV/MCPO-File-Generation-Tool/blob/master/Documentation/HowToUse.md)
 ## How configure the tool [here](https://github.com/GlisseManTV/MCPO-File-Generation-Tool/blob/master/Documentation/HowToConfigure.md)
+## Use Open WebUI directly [here](https://github.com/GlisseManTV/MCPO-File-Generation-Tool/blob/master/Documentation/UseOpenWebUIDirectly.md)
 
 ---
 
