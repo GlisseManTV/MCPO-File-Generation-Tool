@@ -381,3 +381,6 @@ Documentation/MCP_Tools_Reference.md
 test/*
 .roo/rules/arch.md
 RELEASE_NOTES.md
+
+# Project plans and audit reports (local artifacts, not versioned)
+plans/
