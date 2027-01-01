@@ -1,6 +1,6 @@
 openpyxl
 reportlab
-mcp==1.29.0
+mcp==1.29.0  # Pinned: mcpo binary (fork) requires mcp 1.x FastMCP API; do not bump beyond 1.29.x without rebuilding the fork
 py7zr
 fastapi
 uvicorn

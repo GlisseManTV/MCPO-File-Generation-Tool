@@ -1,6 +1,6 @@
 openpyxl
 reportlab
-mcp>=2.0.0
+mcp>=2.4.1  # Pinned floor: mcpo fork requires mcp 1.x; sse_http tracks latest mcp 2.x (>=2.4.1)
 py7zr
 fastapi
 uvicorn
