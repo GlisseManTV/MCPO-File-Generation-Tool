@@ -223,7 +223,9 @@ def search_local_sd(query: str) -> str | None:
         image_b64 = images[0]
         image_data = base64.b64decode(image_b64)
         folder_path = _generate_unique_folder()
-        filename = f"{query.replace(' ', '_')}.png"
+        # Security: generate a random filename instead of deriving it from the
+        # raw query to prevent path traversal / arbitrary file overwrite.
+        filename = f"{uuid.uuid4().hex}.png"
         filepath = os.path.join(folder_path, filename)
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         with open(filepath, "wb") as f:

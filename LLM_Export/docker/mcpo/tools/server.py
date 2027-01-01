@@ -64,7 +64,7 @@ from utils import (
 )
 from utils.pptx_treatment import _resolve_donor_simple
 
-SCRIPT_VERSION = "1.0.4-dev6"
+SCRIPT_VERSION = "1.0.6-dev1"
 
 LOG_LEVEL_ENV = os.getenv("LOG_LEVEL")
 LOG_FORMAT_ENV = os.getenv("LOG_FORMAT", "%(asctime)s %(levelname)s %(name)s - %(message)s")
@@ -1168,6 +1168,13 @@ async def generate_and_archive(
             log.error(f"Error generating file {fname or '<no name>'}: {e}", exc_info=True)
             raise
         generated_paths.append(res["path"])
+
+    # Security: validate archive_name against path traversal before building the path
+    if archive_name:
+        try:
+            archive_name = safe_filename(archive_name)
+        except ValueError as e:
+            raise ValueError(f"Invalid archive name: {e}")
 
     timestamp = __import__("datetime").datetime.now().strftime("%Y%m%d_%H%M%S")
     archive_basename = f"{archive_name or 'archive'}_{timestamp}"

@@ -379,3 +379,5 @@ Documentation/MCP_API_Exposed_Tools.md
 Documentation/MCP_Tools_Reference.md
 .clinerules/Architecture.md
 test/*
+.roo/rules/arch.md
+RELEASE_NOTES.md
