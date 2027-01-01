@@ -24,6 +24,7 @@
             - PERSISTENT_FILES=true
             - FILES_DELAY=1
             - LOG_LEVEL=INFO
+            - TEMP_DIR=/app/temp # <== temp folder for edit_document/review_document intermediate files (default /app/temp inside Docker; change it when running outside Docker, e.g. on macOS where /app is read-only)
             - UNSPLASH_ACCESS_KEY=top-secret
              - IMAGE_SOURCE=local_sd
              - IMAGE_TIMEOUT=60 # <== global timeout (seconds) for all image providers (Unsplash, Pexels, OpenAI, SD). Falls back to LOCAL_SD_TIMEOUT for SD, then 60.
@@ -105,6 +106,7 @@
             - PERSISTENT_FILES=true
             - FILES_DELAY=1
             - LOG_LEVEL=INFO
+            - TEMP_DIR=/app/temp # <== temp folder for edit_document/review_document intermediate files (default /app/temp inside Docker; change it when running outside Docker, e.g. on macOS where /app is read-only)
             - UNSPLASH_ACCESS_KEY=top-secret
              - IMAGE_SOURCE=local_sd
              - IMAGE_TIMEOUT=60 # <== global timeout (seconds) for all image providers (Unsplash, Pexels, OpenAI, SD). Falls back to LOCAL_SD_TIMEOUT for SD, then 60.

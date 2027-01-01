@@ -12,7 +12,7 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
 
-from .security_utils import safe_filename
+from .security_utils import safe_filename, validate_relative_path
 
 EXPORT_DIR_ENV = os.getenv("FILE_EXPORT_DIR")
 EXPORT_DIR = (EXPORT_DIR_ENV or r"/output").rstrip("/")
@@ -490,15 +490,19 @@ def search_openai(query: str) -> str | None:
     return None
 
 
-def _create_csv(data: list[list[str]] | list[str], filename: str | None = None, folder_path: str | None = None) -> dict:
+def _create_csv(data: list[list[str]] | list[str], filename: str | None = None, folder_path: str | None = None, allow_nested: bool = False) -> dict:
     """
     Create a CSV file under folder_path and return {'url','path'}.
+    allow_nested: when True, filename may be a nested RELATIVE path
+    (e.g. 'Project/data.csv', used by generate_and_archive); each segment
+    is validated with safe_filename(). Default False keeps the flat-name
+    behavior used by create_file.
     """
     import csv
     if folder_path is None:
         folder_path = _generate_unique_folder()
     if filename:
-        filename = safe_filename(filename)
+        filename = validate_relative_path(filename) if allow_nested else safe_filename(filename)
         filepath = os.path.join(folder_path, filename)
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         fname = filename
@@ -513,14 +517,18 @@ def _create_csv(data: list[list[str]] | list[str], filename: str | None = None, 
             csv.writer(f).writerow([str(data)])
     return {"url": _public_url(folder_path, fname), "path": filepath}
 
-def _create_raw_file(content: str, filename: str | None = None, folder_path: str | None = None) -> dict:
+def _create_raw_file(content: str, filename: str | None = None, folder_path: str | None = None, allow_nested: bool = False) -> dict:
     """
     Create a raw text-like file and return {'url','path'}.
+    allow_nested: when True, filename may be a nested RELATIVE path
+    (e.g. 'Project/Program.cs', used by generate_and_archive); each segment
+    is validated with safe_filename(). Default False keeps the flat-name
+    behavior used by create_file.
     """
     if folder_path is None:
         folder_path = _generate_unique_folder()
     if filename:
-        filename = safe_filename(filename)
+        filename = validate_relative_path(filename) if allow_nested else safe_filename(filename)
         filepath = os.path.join(folder_path, filename)
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         fname = filename

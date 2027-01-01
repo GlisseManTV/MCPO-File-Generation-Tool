@@ -98,9 +98,50 @@ Clean, scalable, and ready for deployment. 🚀
 
 - 🚫 **Never use** `create_file`, `create_csv`, etc. **before** `generate_and_archive` — it’s strictly forbidden.
 - ✅ Always use `generate_and_archive` for **any** multi-file packaging.
-- 🖼️ Image queries like `![Search](image_query: nature landscape)` are fetched automatically from Unsplash.
+- 🖼️ Image queries like `![Search](image_query: nature landscape)` are fetched automatically from Unsplash. For pdf/docx content, the flat form `{"type": "image", "query": "..."}` is accepted — the nested wrapper form `{"image": {"query": "..."}}` is also accepted and normalized automatically; any other structure is rejected with a guided error.
 - 🔐 File persistence: `persistent=True` (keeps files forever) or `persistent=False` (auto-delete).
 - 🔗 The **only** valid download link is provided by the tool — no fake paths!
+- ⚠️ Always check the **`warnings`** list in the response of `create_file` / `generate_and_archive`: it aggregates ALL non-fatal warnings (`template_warning`, `upload_warning`, ...) so they are never silently missed. The individual `template_warning` / `upload_warning` fields are kept for backward compatibility.
+- 📦 The `_YYYYMMDD_HHMMSS` suffix appended to `archive_name` is **automatic and cannot be disabled** — it guarantees uniqueness (e.g. `archive_name="report"` produces `report_20270101_191426.zip`).
+- 🧩 Structured parameters are forgiving: `data` / `files_data` / `slides_data` passed as a JSON **string** are parsed automatically; anything else is rejected with an explicit guided error (never a raw traceback).
+
+---
+
+## 📊 Excel (XLSX): Templates & Formulas — Important
+
+### Template layout offset (content is NOT necessarily written at A1)
+
+When `use_template=true` (the default) and an XLSX template is configured, the content is written **relative to the template layout**, not at `A1`. The first data cell is driven by the template (e.g. the default template starts content at **`B5`**, with the title zone around `B3`). When a template is applied, the `create_file` / `generate_and_archive` response includes a **`template_warning`** field naming the actual start cell **and the formula shift that was applied**.
+
+### Formula reference shifting is now AUTOMATIC
+
+Write formulas in `content` (e.g. `=B7*C7`, `=SUM(E7:E10)`) **as if the content started at the top-left of the content area** (an `A1` origin). When a template with a non-trivial layout offset is applied, the generator **automatically shifts the RELATIVE cell references** by the real template offset before writing, so the formulas keep pointing at the right cells:
+
+- with the default template (offset **+4 rows / +1 column**, start cell `B5`): `=B7*C7` becomes `=C11*D11` and `=SUM(E7:E10)` becomes `=SUM(F11:F14)`;
+- **ABSOLUTE references** (prefixed with `$`, e.g. `$B$7`, `B$7`, `$C7`) are **never shifted** — use them only when you deliberately want a fixed cell;
+- the applied offset is reported in the `template_warning` of the response (e.g. « relative formula references were automatically shifted by +4 row(s) / +1 column(s) to match the template layout »).
+
+**Documented limitations of the shift (pragmatic regex-based, no external dependency):**
+
+- string literals inside formulas (e.g. `=CONCAT("B7",B7)`) are skipped — only the code outside quotes is scanned;
+- tokens embedded in identifiers are not treated as references (function names like `LOG10`, sheet names like `Sheet2` are safe);
+- **cross-sheet references** (preceded by `!`, e.g. `Sheet2!A1`) are left **unchanged** — data on other sheets is not offset;
+- a reference that would be shifted outside the grid (row/column < 1) is left unchanged.
+
+**Recommendations:**
+
+- ✅ After generating an XLSX **with a template**, verify the result with `full_context_document` (formula cells expose their formula in the `formula` field, plus the cached value in `text`) and check that formula references match the actual cell positions.
+- ✅ Or use `use_template=false` when you want formulas written completely verbatim — the content then starts at `A1`, no shift is applied, and references are predictable.
+- ✅ Without a template (or with a template whose content starts at `A1`, offset `(0,0)`), **no transformation is applied at all** — formulas are written exactly as provided.
+- ℹ️ **Absolute references (`$`) are deliberately NOT shifted** by the formula shift — this is the intended behavior, not a bug: use relative references for content that follows the template layout, and absolute references only when you deliberately want a fixed cell.
+
+### Formulas have NO cached computed value right after generation (normal)
+
+openpyxl **does not evaluate formulas**: a formula cell written by the generator has no cached computed value until the file is opened and recalculated by Excel / LibreOffice. This is expected behavior, not a bug — verify the formula itself via the **`formula`** field of `full_context_document` (the cached `text` value only appears after a real spreadsheet application has saved the file).
+
+### Ragged tables are supported
+
+Rows of unequal lengths are accepted: shorter rows leave trailing cells empty, and empty rows (`[]`) produce empty rows — no error.
 
 ---
 
