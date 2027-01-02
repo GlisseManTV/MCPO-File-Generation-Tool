@@ -49,7 +49,7 @@ from .file_treatment import (
     _generate_filename,
     _cleanup_files,
 )
-from .security_utils import safe_filename, sanitize_path
+from .security_utils import safe_filename, sanitize_path, validate_relative_path
 
 __all__ = [
     # Main creation APIs
@@ -77,6 +77,7 @@ __all__ = [
     # Security
     "safe_filename",
     "sanitize_path",
+    "validate_relative_path",
 
     # PPTX helpers
     "_add_table_from_matrix",
