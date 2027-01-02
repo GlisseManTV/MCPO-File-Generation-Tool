@@ -45,3 +45,32 @@ def sanitize_path(base_dir: str, user_path: str) -> str:
         raise ValueError("Path traversal detected: path escapes base directory")
 
     return resolved
+
+
+def validate_relative_path(path: str) -> str:
+    """
+    Validate a RELATIVE path that may contain nested subdirectories
+    (e.g. 'Project/Program.cs'), as accepted by generate_and_archive.
+
+    Every path segment is validated with safe_filename() (the whole path
+    is NOT passed to safe_filename(), which would reject legitimate '/').
+    Absolute paths, backslashes and empty / '.' / '..' segments are
+    rejected. Returns the normalized relative path.
+
+    Raises ValueError if the path is malicious.
+    """
+    if not path or not path.strip():
+        raise ValueError("Path cannot be empty")
+
+    if '\\' in path:
+        raise ValueError("Path cannot contain backslashes")
+
+    if path.startswith('/'):
+        raise ValueError("Path cannot be absolute")
+
+    for segment in path.split('/'):
+        if segment == '' or segment == '.' or segment == '..':
+            raise ValueError("Path contains invalid segments (empty, '.' or '..')")
+        safe_filename(segment)
+
+    return os.path.normpath(path)

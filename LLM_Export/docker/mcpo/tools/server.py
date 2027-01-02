@@ -61,10 +61,12 @@ from utils import (
     _extract_paragraph_style_info,
     # security
     safe_filename,
+    sanitize_path,
+    validate_relative_path,
 )
 from utils.pptx_treatment import _resolve_donor_simple
 
-SCRIPT_VERSION = "1.0.6"
+SCRIPT_VERSION = "1.0.7"
 
 LOG_LEVEL_ENV = os.getenv("LOG_LEVEL")
 LOG_FORMAT_ENV = os.getenv("LOG_FORMAT", "%(asctime)s %(levelname)s %(name)s - %(message)s")
@@ -100,6 +102,11 @@ os.makedirs(EXPORT_DIR, exist_ok=True)
 
 BASE_URL_ENV = os.getenv("FILE_EXPORT_BASE_URL")
 BASE_URL = (BASE_URL_ENV or "http://localhost:9003/files").rstrip("/")
+
+# Temporary folder used by edit_document / review_document for intermediate files.
+# Defaults to /app/temp (Docker image layout); override with TEMP_DIR when running
+# outside Docker (e.g. local macOS runs where /app is read-only).
+TEMP_DIR = (os.getenv("TEMP_DIR") or "/app/temp").rstrip("/")
 
 LOG_LEVEL_ENV = os.getenv("LOG_LEVEL")
 LOG_FORMAT_ENV = os.getenv(
@@ -166,10 +173,30 @@ if DOCS_TEMPLATE_PATH and os.path.exists(DOCS_TEMPLATE_PATH):
 mcp = FastMCP("file_export")
 
 
+def _resolve_user_token(headers: dict | None) -> str:
+    """
+    Resolve the OpenWebUI token for upload_to_owui flows.
+
+    Prefers the caller's forwarded 'authorization' header (so the uploaded
+    file belongs to the calling user); falls back to the admin TOKEN
+    (JWT_SECRET) when absent, in which case the uploaded file will belong
+    to the admin user.
+    """
+    if headers:
+        auth_header = headers.get("authorization")
+        if auth_header:
+            log.info("Using authorization from MCPO forwarded headers")
+            return auth_header
+        log.warning("Forwarded headers present but no authorization found, using admin TOKEN fallback for upload_to_owui")
+    else:
+        log.info("No forwarded headers, using admin TOKEN fallback for upload_to_owui (the uploaded file will belong to the admin user)")
+    return TOKEN
+
+
 @mcp.tool(
     name="full_context_document",
     title="Return the structure of a document (docx, xlsx, pptx)",
-    description="Return the structure, content, and metadata of a document based on its type (docx, xlsx, pptx). Unified output format with index, type, style, and text."
+    description="Return the structure, content, and metadata of a document based on its type (docx, xlsx, pptx). Unified output format with index, type, style, and text. file_id must be an OpenWebUI file ID of a file uploaded in the chat (from the files metadata injection) or an owui_file_id returned by create_file/generate_and_archive with upload_to_owui=true; export-server files are not editable. For xlsx, formula cells expose the formula in the 'formula' field (e.g. '=SUM(E6:E8)') and the cached computed value in 'text' when available."
 )
 async def full_context_document(
     file_id: str,
@@ -179,6 +206,14 @@ async def full_context_document(
 ) -> dict:
     """
     Inspect a document structure (docx/xlsx/pptx) and return a unified JSON representation.
+
+    Args:
+        file_id: OpenWebUI file ID of a file uploaded in the chat (from the files
+            metadata injection), or the owui_file_id returned by create_file /
+            generate_and_archive when upload_to_owui=true. Export-server files
+            (URLs from create_file, export_ folder names) are NOT editable.
+        file_name: Name of the file with extension (e.g., 'report.docx'). Must
+            match the document identified by file_id.
     """
     user_token = TOKEN
     if headers:
@@ -192,7 +227,7 @@ async def full_context_document(
         log.info("No forwarded headers, using admin TOKEN fallback")
 
     try:
-        user_file = download_file(file_id=file_id, token=user_token)
+        user_file = download_file(file_id=file_id, token=user_token, expect_zip=True)
         if isinstance(user_file, dict) and "error" in user_file:
             return json.dumps(user_file, indent=4, ensure_ascii=False)
 
@@ -261,20 +296,45 @@ async def full_context_document(
                 para_id_counter += 1
 
         elif file_type == "xlsx":
-            wb = load_workbook(user_file, read_only=True, data_only=True)
-            for sheet_name in wb.sheetnames:
-                sheet = wb[sheet_name]
-                for row_idx, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+            # Load the workbook twice: data_only=True exposes the cached
+            # computed values, data_only=False exposes the formulas themselves.
+            # Formula cells are then reported with BOTH the formula (in the
+            # "formula" field, e.g. "=SUM(E6:E8)") and the cached value (in
+            # "text"). When no cached value is available (file never opened by
+            # Excel/LibreOffice), the formula is used as the cell text so the
+            # formula is never invisible.
+            wb_values = load_workbook(user_file, read_only=True, data_only=True)
+            wb_formulas = load_workbook(user_file, read_only=True, data_only=False)
+            for sheet_name in wb_values.sheetnames:
+                sheet = wb_values[sheet_name]
+                sheet_formulas = wb_formulas[sheet_name]
+                for row_idx, (row, row_formulas) in enumerate(
+                    zip(
+                        sheet.iter_rows(values_only=True),
+                        sheet_formulas.iter_rows(values_only=True),
+                    ),
+                    start=1,
+                ):
                     for col_idx, cell in enumerate(row, start=1):
-                        if cell is None or str(cell).strip() == "":
+                        formula_val = row_formulas[col_idx - 1] if col_idx - 1 < len(row_formulas) else None
+                        formula = (
+                            str(formula_val).strip()
+                            if isinstance(formula_val, str) and formula_val.strip().startswith("=")
+                            else None
+                        )
+                        has_value = cell is not None and str(cell).strip() != ""
+                        if not has_value and not formula:
                             continue
                         col_letter = sheet.cell(row=row_idx, column=col_idx).column_letter
                         cell_ref = f"{col_letter}{row_idx}"
-                        structure["body"].append({
+                        cell_entry = {
                             "index": cell_ref,
                             "type": "cell",
-                            "text": str(cell)
-                        })
+                            "text": str(cell) if has_value else formula,
+                        }
+                        if formula:
+                            cell_entry["formula"] = formula
+                        structure["body"].append(cell_entry)
 
         elif file_type == "pptx":
             prs = Presentation(user_file)
@@ -382,8 +442,16 @@ async def edit_document(
 ) -> dict:
     """
     Apply structural/content edits to a DOCX/XLSX/PPTX document.
+
+    Args:
+        file_id: OpenWebUI file ID of a file uploaded in the chat (from the files
+            metadata injection), or the owui_file_id returned by create_file /
+            generate_and_archive when upload_to_owui=true. Export-server files
+            (URLs from create_file, export_ folder names) are NOT editable.
+        file_name: Name of the file with extension (e.g., 'report.docx'). Must
+            match the document identified by file_id.
     """
-    temp_folder = f"/app/temp/{uuid.uuid4()}"
+    temp_folder = f"{TEMP_DIR}/{uuid.uuid4()}"
     os.makedirs(temp_folder, exist_ok=True)
     user_token = TOKEN
     if headers:
@@ -397,7 +465,7 @@ async def edit_document(
         log.info("No forwarded headers, using admin TOKEN fallback")
 
     try:
-        user_file = download_file(file_id, token=user_token)
+        user_file = download_file(file_id, token=user_token, expect_zip=True)
         if isinstance(user_file, dict) and "error" in user_file:
             return json.dumps(user_file, indent=4, ensure_ascii=False)
 
@@ -760,7 +828,7 @@ async def edit_document(
 @mcp.tool(
     name="review_document",
     title="Review and comment on various document types",
-    description="Review an existing document of various types (docx, xlsx, pptx), perform corrections and add comments."
+    description="Review an existing document of various types (docx, xlsx, pptx), perform corrections and add comments. file_id must be an OpenWebUI file ID of a file uploaded in the chat (from the files metadata injection) or an owui_file_id returned by create_file/generate_and_archive with upload_to_owui=true; export-server files are not editable."
 )
 async def review_document(
     file_id: str,
@@ -773,7 +841,15 @@ async def review_document(
     Generic document review function that works with different document types.
     File type is automatically detected from the file extension.
     Returns a markdown hyperlink for downloading the reviewed document.
-    
+
+    Args:
+        file_id: OpenWebUI file ID of a file uploaded in the chat (from the files
+            metadata injection), or the owui_file_id returned by create_file /
+            generate_and_archive when upload_to_owui=true. Export-server files
+            (URLs from create_file, export_ folder names) are NOT editable.
+        file_name: Name of the file with extension (e.g., 'report.docx'). Must
+            match the document identified by file_id.
+
     For Excel files (.xlsx):
     - The index must be a cell reference (e.g. "A1", "B3", "C10")
     - These correspond to the "index" key returned by the full_context_document() function
@@ -787,7 +863,7 @@ async def review_document(
     - The index should be a slide ID in the format "sid:<slide_id>"
     - These correspond to the "id_key" field returned by the full_context_document() function
     """
-    temp_folder = f"/app/temp/{uuid.uuid4()}"
+    temp_folder = f"{TEMP_DIR}/{uuid.uuid4()}"
     os.makedirs(temp_folder, exist_ok=True)
     user_token = TOKEN
     if headers:
@@ -800,7 +876,7 @@ async def review_document(
     else:
         logging.info("ℹ️ No forwarded headers, using admin TOKEN fallback")
     try:
-        user_file = download_file(file_id, token=user_token)
+        user_file = download_file(file_id, token=user_token, expect_zip=True)
         if isinstance(user_file, dict) and "error" in user_file:
             return json.dumps(user_file, indent=4, ensure_ascii=False)
 
@@ -1029,8 +1105,213 @@ async def review_document(
         )
 
 
+# ---------------------------------------------------------------------------
+# Defensive argument coercion helpers (1.0.7 UX guardrails)
+# Production incidents: opaque 500s / AttributeError tracebacks caused by LLM
+# callers passing structured arguments with unexpected types ('data' as a
+# JSON string, nested image items like {"image": {"query": ...}}, etc.).
+# These helpers convert such inputs into guided error messages (or normalize
+# them when a reasonable interpretation exists).
+# ---------------------------------------------------------------------------
+
+def _parse_json_object_arg(value, arg_name):
+    """
+    Coerce an LLM-provided structured argument into a JSON object (dict).
+
+    A JSON-encoded string is parsed automatically (double-encoded JSON, e.g.
+    "\\"{...}\\"", is tolerated). Returns (value, error) where error is a
+    guided error dict ({"error": {"message": ...}}) when the value cannot be
+    interpreted as a JSON object, or None when the value is acceptable
+    (dict) or deliberately left alone (None, for arguments handled by the
+    caller's alias/fallback logic).
+    """
+    if isinstance(value, dict):
+        return value, None
+    if value is None:
+        return None, None
+    received = type(value).__name__
+    if isinstance(value, str):
+        candidate = value.strip()
+        for _ in range(2):  # tolerate double-encoded JSON
+            if not candidate:
+                break
+            try:
+                parsed = json.loads(candidate)
+            except (json.JSONDecodeError, ValueError):
+                break
+            if isinstance(parsed, dict):
+                log.debug(f"Argument '{arg_name}' was passed as a JSON string; parsed automatically")
+                return parsed, None
+            if not isinstance(parsed, str):
+                received = type(parsed).__name__
+                break
+            candidate = parsed.strip()
+    return None, {
+        "error": {
+            "message": (
+                f"The '{arg_name}' parameter must be a JSON object (dict), "
+                f"received {received}. Example: "
+                '{"format": "pdf", "filename": "report.pdf", "content": [...]}. '
+                "If you passed a JSON string, it will be parsed automatically."
+            )
+        }
+    }
+
+
+def _coerce_files_data(files_data):
+    """
+    Coerce the 'files_data' argument of generate_and_archive into a list of
+    JSON objects (dicts). Accepts a JSON-encoded string (double-encoded
+    tolerated) and parses string entries automatically. Returns
+    (value, error) following the same convention as _parse_json_object_arg.
+    """
+    if isinstance(files_data, str):
+        candidate = files_data.strip()
+        for _ in range(2):  # tolerate double-encoded JSON
+            if not candidate:
+                break
+            try:
+                parsed = json.loads(candidate)
+            except (json.JSONDecodeError, ValueError):
+                break
+            if isinstance(parsed, list):
+                log.debug("Argument 'files_data' was passed as a JSON string; parsed automatically")
+                files_data = parsed
+                break
+            if not isinstance(parsed, str):
+                break
+            candidate = parsed.strip()
+    if isinstance(files_data, list):
+        normalized = []
+        for i, entry in enumerate(files_data):
+            if isinstance(entry, dict):
+                normalized.append(entry)
+                continue
+            if isinstance(entry, str):
+                try:
+                    parsed = json.loads(entry)
+                except (json.JSONDecodeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    normalized.append(parsed)
+                    continue
+            return None, {
+                "error": {
+                    "message": (
+                        f"Invalid entry at index {i} of 'files_data': each file must be a "
+                        f"JSON object (dict), received {type(entry).__name__}. Example: "
+                        '{"format": "pdf", "filename": "report.pdf", "content": [...]}'
+                    )
+                }
+            }
+        return normalized, None
+    return None, {
+        "error": {
+            "message": (
+                "The 'files_data' parameter must be a list of JSON objects (dicts), "
+                f"received {type(files_data).__name__}. Example: "
+                '[{"format": "pdf", "filename": "report.pdf", "content": [...]}, ...]. '
+                "If you passed a JSON string, it will be parsed automatically."
+            )
+        }
+    }
+
+
+def _coerce_slides_data(slides_data):
+    """
+    Coerce the 'slides_data' argument (pptx) into a list of slide dicts.
+    Accepts a JSON-encoded string. Returns (value, error_message) where
+    error_message is a guided string (not a dict) so callers can either
+    return it (create_file) or raise it (generate_and_archive).
+    """
+    if slides_data is None:
+        return [], None
+    if isinstance(slides_data, str):
+        try:
+            parsed = json.loads(slides_data)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, list):
+            log.debug("Argument 'slides_data' was passed as a JSON string; parsed automatically")
+            slides_data = parsed
+    if isinstance(slides_data, list) and all(isinstance(s, dict) for s in slides_data):
+        return slides_data, None
+    return None, (
+        "The 'slides_data' parameter must be a list of slide objects (dicts), "
+        f"received {type(slides_data).__name__}. Example: "
+        '[{"title": "...", "content": ["..."], "image_query": "..."}]. '
+        "If you passed a JSON string, it will be parsed automatically."
+    )
+
+
+def _normalize_structured_content(content, arg_name="content"):
+    """
+    Normalize structured content items for the pdf/docx formats.
+
+    Accepts the flat item form {"type": "image", "query": "..."} and
+    tolerates the common nested wrapper form {"image": {"query": "..."}}
+    (normalized to the flat form). A single item (dict) is wrapped into a
+    list. Returns (value, error) following the same convention as
+    _parse_json_object_arg; strings/None pass through unchanged.
+    """
+    if content is None or isinstance(content, str):
+        return content, None
+    if isinstance(content, dict):
+        content = [content]
+    if not isinstance(content, list):
+        return None, {
+            "error": {
+                "message": (
+                    f"The '{arg_name}' parameter must be a list of content items or a string, "
+                    f"received {type(content).__name__}. Example: "
+                    '[{"type": "paragraph", "text": "..."}, {"type": "image", "query": "..."}]'
+                )
+            }
+        }
+    normalized = []
+    for i, item in enumerate(content):
+        if isinstance(item, str):
+            normalized.append(item)
+            continue
+        if isinstance(item, dict):
+            if "type" in item:
+                normalized.append(item)
+                continue
+            # Tolerate nested wrapper forms: {"image": {"query": ...}} or
+            # {"image_query": {"query": ...}} -> normalize to the flat form
+            wrapper_keys = [k for k in ("image", "image_query") if k in item]
+            if len(wrapper_keys) == 1 and isinstance(item[wrapper_keys[0]], dict):
+                inner = item[wrapper_keys[0]]
+                query = inner.get("query") or inner.get("text") or ""
+                if query:
+                    normalized.append({"type": "image", "query": query})
+                    continue
+        try:
+            got = json.dumps(item, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            got = str(item)
+        return normalized, {
+            "error": {
+                "message": (
+                    f"Invalid content item at index {i} (in '{arg_name}'): expected "
+                    '{"type": "image", "query": "..."} '
+                    '(or {"image": {"query": ...}}), got '
+                    f"{got[:200]}"
+                )
+            }
+        }
+    return normalized, None
+
+
 @mcp.tool()
-async def create_file(data: dict, persistent: bool = PERSISTENT_FILES, use_template: bool = True) -> dict:
+async def create_file(
+    data: dict,
+    persistent: bool = PERSISTENT_FILES,
+    use_template: bool = True,
+    upload_to_owui: bool = False,
+    format: str | None = None,
+    headers: dict | None = None
+) -> dict:
     """
     Create a single file based on 'data' description.
     data examples:
@@ -1040,14 +1321,44 @@ async def create_file(data: dict, persistent: bool = PERSISTENT_FILES, use_templ
       {"format":"xlsx","filename":"data.xlsx","content":[[...]],"title":"..."}
       {"format":"csv","filename":"data.csv","content":[[...]]}
       {"format":"txt|xml|py|...","filename":"file.ext","content":"string"}
-    use_template: if True (default), the configured default template (docx/pptx/xlsx) is applied when available; if False, a blank document is created. Ignored for formats without templates (pdf, csv, txt...).
+    format: the output format is specified INSIDE the 'data' dict via the "format" key (pdf, docx, pptx, xlsx, csv, txt, or any extension-based format). For convenience, a top-level "format" argument is also accepted as an alias: it is used only when data["format"] is missing or empty (data["format"] always takes priority).
+    use_template: if True (default), the configured default template (docx/pptx/xlsx) is applied when available; if False, a blank document is created. Ignored for formats without templates (pdf, csv, txt...). NOTE for xlsx: a template defines its own content start cell (e.g. B5 with the default template). Formulas you provide are written as if the content started at the top-left of the content area: RELATIVE cell references (e.g. =B7*C7, =SUM(E7:E10)) are automatically shifted to the real template offset (e.g. +4 rows / +1 column with the default template), while ABSOLUTE references ($B$7) are NOT shifted. When a template is applied the response includes a template_warning with the actual start cell and the applied shift — verify formula cell references via full_context_document after generation.
+    upload_to_owui: if True, the generated file is ALSO uploaded to OpenWebUI so it becomes inspectable/editable/reviewable. The upload uses the caller's forwarded authorization token (so the file belongs to the calling user); if no token is forwarded, the admin JWT_SECRET fallback is used and the file will belong to the admin user. The response then includes owui_file_id, which can be passed to full_context_document / edit_document / review_document. If the upload fails, the export url is still returned along with an upload_warning field (generation never fails because of the upload). Workflow: generate with upload_to_owui=true -> take owui_file_id -> full_context_document/edit_document/review_document on it. Recommendation: if post-generation verification or editing is expected, set upload_to_owui=true to obtain an owui_file_id usable with full_context_document / edit_document / review_document (files generated WITHOUT it have no owui_file_id and cannot be edited).
+    warnings: the response may include a 'warnings' list aggregating ALL non-fatal warnings (template_warning, upload_warning, ...) — check it systematically. Robustness: a 'data' passed as a JSON string is parsed automatically (guided error otherwise); for pdf/docx, nested image items like {"image": {"query": "..."}} are accepted and normalized to {"type": "image", "query": "..."}; 'slides_data' must be a list of slide dicts (a JSON string is parsed automatically).
     """
     log.debug("Creating file via tool (server.py)")
+    # Guardrail (production incident: "'str' object has no attribute 'get'"):
+    # 'data' must be a JSON object (dict). LLM callers sometimes pass the
+    # object as a JSON-encoded string; parse it automatically when possible,
+    # otherwise return a guided error instead of an AttributeError traceback.
+    data, _data_err = _parse_json_object_arg(data, "data")
+    if _data_err is not None:
+        log.warning(f"Rejected invalid 'data' argument: {_data_err['error']['message']}")
+        return _data_err
+    # Accept a top-level "format" argument as an alias for data["format"]:
+    # callers (LLMs) sometimes invoke create_file(format="xlsx", data={...})
+    # instead of nesting the format inside data. data["format"] keeps priority.
+    if format:
+        if data is None:
+            data = {"format": format}
+        elif not str(data.get("format") or "").strip():
+            data = {**data, "format": format}
+    if not isinstance(data, dict):
+        _msg = (
+            "The 'data' parameter is required and must be a JSON object (dict), "
+            f"received {type(data).__name__}. Example: "
+            '{"format": "pdf", "filename": "report.pdf", "content": [...]}. '
+            "If you passed a JSON string, it will be parsed automatically."
+        )
+        log.warning(_msg)
+        return {"error": {"message": _msg}}
     folder_path = _generate_unique_folder()
     format_type = (data.get("format") or "").lower()
     filename = data.get("filename")
     content = data.get("content")
     title = data.get("title")
+    xlsx_template_used = False
+    warnings: list[str] = []
 
     # Fallback: honor the "use_template" key inside data if present (data value wins)
     if "use_template" in data:
@@ -1061,11 +1372,26 @@ async def create_file(data: dict, persistent: bool = PERSISTENT_FILES, use_templ
             log.warning(f"Rejected malicious filename: {e}")
             return {"error": {"message": f"Invalid filename: {e}"}}
 
+    # Guardrail (production incident: nested image items causing opaque 500s):
+    # for the structured formats (pdf, docx), normalize content items: accept
+    # the flat form {"type": "image", "query": ...} and the nested wrapper
+    # form {"image": {"query": ...}} (normalized to the flat form); return a
+    # guided error for incomprehensible items.
+    if format_type in ("pdf", "docx"):
+        content, _content_err = _normalize_structured_content(content, "content")
+        if _content_err is not None:
+            log.warning(f"Rejected invalid content: {_content_err['error']['message']}")
+            return _content_err
+
     if format_type == "pdf":
         result = create_pdf(content if isinstance(content, list) else [str(content or "")], filename, folder_path=folder_path)
     elif format_type == "pptx":
+        slides_data, _slides_err = _coerce_slides_data(data.get("slides_data", []))
+        if _slides_err is not None:
+            log.warning(f"Rejected invalid slides_data: {_slides_err}")
+            return {"error": {"message": _slides_err}}
         result = create_presentation(
-            data.get("slides_data", []),
+            slides_data,
             filename,
             folder_path=folder_path,
             title=title,
@@ -1080,6 +1406,7 @@ async def create_file(data: dict, persistent: bool = PERSISTENT_FILES, use_templ
             docx_template_path=DOCX_TEMPLATE_PATH if use_template else None,
         )
     elif format_type == "xlsx":
+        xlsx_template_used = bool(use_template and XLSX_TEMPLATE_PATH)
         result = create_excel(
             content if content is not None else [],
             filename,
@@ -1093,10 +1420,61 @@ async def create_file(data: dict, persistent: bool = PERSISTENT_FILES, use_templ
         use_filename = filename or f"export.{format_type or 'txt'}"
         result = _create_raw_file(content if content is not None else "", use_filename, folder_path=folder_path)
 
+    response = {"url": result["url"]}
+
+    # BUG C / DEFECT 2: xlsx templates lay out content relative to the template
+    # (start cell driven by the template's auto_filter, e.g. B5 with the default
+    # template), not necessarily A1. Relative formula references are shifted by
+    # the real template offset before writing (absolute $-references are left
+    # unchanged). Surface it so callers can verify formula cell references
+    # instead of discovering silently broken references.
+    if xlsx_template_used:
+        _shift = result.get("formula_shift") or {}
+        _srows = int(_shift.get("rows", 0) or 0)
+        _scols = int(_shift.get("cols", 0) or 0)
+        _shift_note = (
+            f"; relative formula references were automatically shifted by "
+            f"{_srows:+d} row(s) / {_scols:+d} column(s) to match the template layout "
+            "(absolute $-references are left unchanged)"
+            if (_srows or _scols) else ""
+        )
+        response["template_warning"] = (
+            "xlsx template applied - content is written relative to the template layout "
+            f"(first data cell: {result.get('start_cell', 'A1')}, not necessarily A1)"
+            f"{_shift_note}; "
+            "verify formula cell references via full_context_document after generation"
+        )
+        warnings.append(response["template_warning"])
+
+    # Optional upload to OpenWebUI: gives the generated file an owui_file_id
+    # usable with full_context_document / edit_document / review_document.
+    if upload_to_owui:
+        user_token = _resolve_user_token(headers)
+        base_name, ext = os.path.splitext(filename or os.path.basename(result["path"]))
+        upload_result = upload_file(
+            file_path=result["path"],
+            filename=base_name,
+            file_type=ext.lstrip("."),
+            token=user_token,
+        )
+        if isinstance(upload_result, dict) and "error" in upload_result:
+            # Graceful degradation: generation succeeded, upload failed
+            response["upload_warning"] = upload_result["error"].get("message", str(upload_result))
+            warnings.append(response["upload_warning"])
+        else:
+            response["owui_file_id"] = upload_result["file_id"]
+            response["owui_download_link"] = upload_result["file_path_download"]
+
+    # Aggregate all non-fatal warnings in a single list so consumers scanning
+    # the response see them systematically (the individual template_warning /
+    # upload_warning fields are kept for backward compatibility).
+    if warnings:
+        response["warnings"] = warnings
+
     if not persistent:
         _cleanup_files(folder_path, FILES_DELAY)
 
-    return {"url": result["url"]}
+    return response
 
 
 @mcp.tool()
@@ -1105,30 +1483,60 @@ async def generate_and_archive(
     archive_format: str = "zip",
     archive_name: str | None = None,
     persistent: bool = PERSISTENT_FILES,
-    use_template: bool = True
+    use_template: bool = True,
+    upload_to_owui: bool = False,
+    headers: dict | None = None
 ) -> dict:
     """
     Generate multiple files then archive them.
-    files_data: list of 'data' dicts (same shape as for create_file)
+    files_data: list of 'data' dicts (same shape as for create_file). Unlike create_file, the "filename" key supports nested RELATIVE paths (e.g. "Project/Program.cs"): the subdirectories are recreated inside the archive and the archive preserves the relative tree. Absolute paths, '..' segments and backslashes are rejected.
     archive_format: zip | 7z | tar.gz
-    use_template: global flag (default True) applied to all files; can be overridden per file with the "use_template": false key in each data dict of files_data (per-file value wins).
+    archive_name: optional base name for the archive. A timestamp suffix (_YYYYMMDD_HHMMSS) is automatically appended to guarantee uniqueness (e.g. archive_name="report" produces "report_20270101_191426.zip"); the name is validated against path traversal.
+    use_template: global flag (default True) applied to all files; can be overridden per file with the "use_template": false key in each data dict of files_data (per-file value wins). NOTE for xlsx: formulas you provide are written as if the content started at the top-left of the content area; RELATIVE cell references are automatically shifted to the real template offset (absolute $-references are NOT shifted). When a template is applied the response includes a template_warning with the actual content start cell and the applied shift — verify formula cell references via full_context_document after generation.
+    upload_to_owui: if True, the generated ARCHIVE is ALSO uploaded to OpenWebUI using the caller's forwarded authorization token (admin JWT_SECRET fallback otherwise; the file then belongs to the admin user). The response includes archive_url (same as url) and, on success, owui_file_id which can be passed to full_context_document / edit_document / review_document. If the upload fails, the archive urls are still returned along with an upload_warning field. Workflow: generate with upload_to_owui=true -> take owui_file_id -> full_context_document/edit_document/review_document on it. Recommendation: if post-generation verification or editing is expected, set upload_to_owui=true to obtain an owui_file_id usable with full_context_document / edit_document / review_document (archives generated WITHOUT it have no owui_file_id and cannot be edited).
+    warnings: the response may include a 'warnings' list aggregating ALL non-fatal warnings (template_warning, upload_warning, ...) — check it systematically. Robustness: 'files_data' passed as a JSON string is parsed automatically (guided error otherwise), each entry must be a JSON object (dict); for pdf/docx, nested image items like {"image": {"query": "..."}} are accepted and normalized; 'slides_data' must be a list of slide dicts.
     """
     log.debug("Generating archive via tool (server.py)")
+    # Guardrail: 'files_data' must be a list of JSON objects (dicts). Accept a
+    # JSON-encoded string; per-entry strings are parsed automatically; guided
+    # errors otherwise (never a raw AttributeError/TypeError).
+    files_data, _fd_err = _coerce_files_data(files_data)
+    if _fd_err is not None:
+        log.warning(f"Rejected invalid 'files_data' argument: {_fd_err['error']['message']}")
+        return _fd_err
     folder_path = _generate_unique_folder()
     generated_paths: list[str] = []
+    xlsx_template_start_cells: list[str] = []
+    xlsx_template_shifts: list[tuple[int, int]] = []
+    warnings: list[str] = []
 
-    for file_info in files_data or []:
+    for _file_idx, file_info in enumerate(files_data or []):
         fmt = (file_info.get("format") or "").lower()
         fname = file_info.get("filename")
         content = file_info.get("content")
         title = file_info.get("title")
+        # Guardrail: normalize structured content items for pdf/docx (accept
+        # nested image wrappers like {"image": {"query": ...}}, guided error
+        # for incomprehensible items — same policy as create_file)
+        if fmt in ("pdf", "docx"):
+            content, _content_err = _normalize_structured_content(
+                content, f"files_data[{_file_idx}].content"
+            )
+            if _content_err is not None:
+                raise ValueError(_content_err["error"]["message"])
         # Per-file template override: per-file value wins, otherwise the global flag is used
         file_use_template = _env_bool(file_info["use_template"]) if "use_template" in file_info else use_template
 
-        # Validate filename to prevent path traversal
+        # Validate filename to prevent path traversal. Unlike create_file,
+        # nested RELATIVE paths are supported here (e.g. "Project/Program.cs"):
+        # each path segment is validated with safe_filename(), and the resolved
+        # path must stay inside the export folder (defense in depth via
+        # sanitize_path). Parent subdirectories are created before writing.
         if fname:
             try:
-                fname = safe_filename(fname)
+                fname = validate_relative_path(fname)
+                sanitize_path(folder_path, fname)
+                os.makedirs(os.path.dirname(os.path.join(folder_path, fname)), exist_ok=True)
             except ValueError as e:
                 log.warning(f"Rejected malicious filename: {e}")
                 raise ValueError(f"Invalid filename: {e}")
@@ -1136,8 +1544,11 @@ async def generate_and_archive(
             if fmt == "pdf":
                 res = create_pdf(content if isinstance(content, list) else [str(content or "")], fname, folder_path=folder_path)
             elif fmt == "pptx":
+                _slides, _slides_err = _coerce_slides_data(file_info.get("slides_data", []))
+                if _slides_err is not None:
+                    raise ValueError(_slides_err)
                 res = create_presentation(
-                    file_info.get("slides_data", []),
+                    _slides,
                     fname,
                     folder_path=folder_path,
                     title=title,
@@ -1159,11 +1570,17 @@ async def generate_and_archive(
                     title=title,
                     xlsx_template_path=XLSX_TEMPLATE_PATH if (file_use_template and "xlsx_template_path" in create_excel.__code__.co_varnames) else None,  # type: ignore
                 )
+                if res.get("template_applied"):
+                    xlsx_template_start_cells.append(str(res.get("start_cell", "A1")))
+                    _sh = res.get("formula_shift") or {}
+                    xlsx_template_shifts.append(
+                        (int(_sh.get("rows", 0) or 0), int(_sh.get("cols", 0) or 0))
+                    )
             elif fmt == "csv":
-                res = _create_csv(content if content is not None else [], fname, folder_path=folder_path)
+                res = _create_csv(content if content is not None else [], fname, folder_path=folder_path, allow_nested=True)
             else:
                 use_fname = fname or f"export.{fmt or 'txt'}"
-                res = _create_raw_file(content if content is not None else "", use_fname, folder_path=folder_path)
+                res = _create_raw_file(content if content is not None else "", use_fname, folder_path=folder_path, allow_nested=True)
         except Exception as e:
             log.error(f"Error generating file {fname or '<no name>'}: {e}", exc_info=True)
             raise
@@ -1200,10 +1617,56 @@ async def generate_and_archive(
             for p in generated_paths:
                 zipf.write(p, os.path.relpath(p, folder_path))
 
+    archive_url = _public_url(folder_path, archive_filename)
+    # "url" is kept for backward compatibility; "archive_url" is the canonical key
+    response = {"url": archive_url, "archive_url": archive_url}
+
+    # BUG C / DEFECT 2: surface xlsx template layout offsets + formula shift
+    # (same as create_file)
+    if xlsx_template_start_cells:
+        _srows, _scols = next(((r, c) for r, c in xlsx_template_shifts if r or c), (0, 0))
+        _shift_note = (
+            f"; relative formula references were automatically shifted by "
+            f"{_srows:+d} row(s) / {_scols:+d} column(s) to match the template layout "
+            "(absolute $-references are left unchanged)"
+            if (_srows or _scols) else ""
+        )
+        response["template_warning"] = (
+            "xlsx template applied - content is written relative to the template layout "
+            f"(first data cells: {', '.join(xlsx_template_start_cells)}, not necessarily A1)"
+            f"{_shift_note}; "
+            "verify formula cell references via full_context_document after generation"
+        )
+        warnings.append(response["template_warning"])
+
+    # Optional upload of the archive itself to OpenWebUI
+    if upload_to_owui:
+        user_token = _resolve_user_token(headers)
+        base_name, ext = os.path.splitext(archive_filename)
+        upload_result = upload_file(
+            file_path=archive_path,
+            filename=base_name,
+            file_type=ext.lstrip("."),
+            token=user_token,
+        )
+        if isinstance(upload_result, dict) and "error" in upload_result:
+            # Graceful degradation: generation succeeded, upload failed
+            response["upload_warning"] = upload_result["error"].get("message", str(upload_result))
+            warnings.append(response["upload_warning"])
+        else:
+            response["owui_file_id"] = upload_result["file_id"]
+            response["owui_download_link"] = upload_result["file_path_download"]
+
+    # Aggregate all non-fatal warnings in a single list so consumers scanning
+    # the response see them systematically (the individual template_warning /
+    # upload_warning fields are kept for backward compatibility).
+    if warnings:
+        response["warnings"] = warnings
+
     if not persistent:
         _cleanup_files(folder_path, FILES_DELAY)
 
-    return {"url": _public_url(folder_path, archive_filename)}
+    return response
 
 
 if __name__ == "__main__":
